@@ -26,6 +26,7 @@ if sys.platform == 'win32':
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 from wsj_config import WSJConfig
+from yahoo_auctions_scraper import parse_search_page
 
 try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
@@ -649,64 +650,35 @@ def _is_relevant_raw_url_listing(title: str, series_key: str) -> bool:
 def _extract_yahoo_listings(page, url: str) -> list[dict]:
     """Extract listings from a Yahoo Auctions search results page.
 
-    Yahoo embeds title/price/image in data-attributes on the Product__imageLink
-    anchor tags (data-auction-id, data-auction-title, data-auction-price, etc.).
+    Uses yahoo_auctions_scraper.parse_search_page: since Dec 2026 the page is
+    Next.js and the listings are only in its __NEXT_DATA__ JSON (the old
+    data-auction-* anchors are gone). Yahoo's fuzzy fallback results for a
+    query with no exact matches count as 0 listings.
     """
-    listings = []
-    seen_ids = set()
-
-    # Product__imageLink anchors carry all item data in data-attributes
-    links = page.query_selector_all('a[data-auction-id]')
-    logger.info(f"    Yahoo page: {len(links)} auction links found")
-
-    if len(links) == 0:
+    items = parse_search_page(page.content())
+    if items is None:
         try:
             title = page.title()
             snippet = page.inner_text('body')[:300] if page.query_selector('body') else '(no body)'
-            logger.warning(f"    Yahoo 0 results — page title: {title}")
+            logger.warning(f"    Yahoo page not understood — page title: {title}")
             logger.warning(f"    Yahoo page snippet: {snippet[:200]}")
             debug_path = Path(WSJConfig.DATA_DIR) / 'yahoo_debug.png'
             page.screenshot(path=str(debug_path))
             logger.info(f"    Yahoo debug screenshot saved to {debug_path}")
         except Exception as dbg_err:
             logger.warning(f"    Yahoo debug capture failed: {dbg_err}")
+        return []
+    logger.info(f"    Yahoo page: {len(items)} listings found")
 
-    for link in links:
-        try:
-            item_id = link.get_attribute('data-auction-id')
-            if not item_id or item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-
-            title = link.get_attribute('data-auction-title') or item_id
-            title = title[:120]
-
-            price_raw = None
-            price_str = link.get_attribute('data-auction-price')
-            if price_str:
-                try:
-                    price_raw = float(price_str.replace(',', ''))
-                except ValueError:
-                    pass
-
-            href = link.get_attribute('href') or ''
-            full_link = href if href.startswith('http') else f"https://auctions.yahoo.co.jp/jp/auction/{item_id}"
-            listing_id = f"yahoo_{item_id}"
-
-            listings.append({
-                'item_id': item_id,
-                'listing_id': listing_id,
-                'title': title,
-                'price': price_raw,
-                'currency': 'JPY',
-                'link': full_link,
-                'image_url': None,  # Yahoo CDN images require auth, Telegram can't fetch them
-            })
-
-        except Exception:
-            continue
-
-    return listings
+    return [{
+        'item_id': it['id'],
+        'listing_id': f"yahoo_{it['id']}",
+        'title': it['title'][:120],
+        'price': it['price'],
+        'currency': 'JPY',
+        'link': it['link'],
+        'image_url': None,  # Yahoo CDN images require auth, Telegram can't fetch them
+    } for it in items]
 
 
 def _wait_for_yahoo_page(page):

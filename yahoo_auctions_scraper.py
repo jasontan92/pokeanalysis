@@ -6,8 +6,16 @@ The search results page is server-rendered, so it is fetched with a plain
 HTTP request first (~1.3s, vs ~13s for a browser). Playwright is only used
 when that reply is inconclusive — e.g. a bot challenge. The browser path
 requires xvfb on Linux (headless=False needed to bypass bot detection).
+
+Since Dec 2026 the page is a Next.js app: the result anchors no longer carry
+data-auction-* attributes, and the listings are only in the
+<script id="__NEXT_DATA__"> JSON. parse_search_page() reads that (and still
+understands the old anchors, in case Yahoo serves the old markup to some
+visitors). Both the HTTP and the browser path, and wsj_monitor.py, use it.
 """
 
+import html as html_lib
+import json
 import logging
 import re
 import time
@@ -21,16 +29,108 @@ import requests
 logger = logging.getLogger(__name__)
 
 try:
-    from bs4 import BeautifulSoup
-    BS4_AVAILABLE = True
-except ImportError:
-    BS4_AVAILABLE = False
-
-try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
+
+
+AUCTION_URL = "https://auctions.yahoo.co.jp/jp/auction/{}"
+# Yahoo!フリマ (PayPay Flea Market) items appear in auction search results;
+# the auction URL 404s for them.
+FLEA_URL = "https://paypayfleamarket.yahoo.co.jp/item/{}"
+
+_NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+_LEGACY_ANCHOR_RE = re.compile(r'<a\b[^>]*\bdata-auction-id="[^"]*"[^>]*>', re.S)
+
+
+def _attr(tag: str, name: str) -> Optional[str]:
+    m = re.search(rf'\b{name}="([^"]*)"', tag)
+    return html_lib.unescape(m.group(1)) if m else None
+
+
+def _to_float(v) -> Optional[float]:
+    if v is None or v == '':
+        return None
+    try:
+        return float(str(v).replace(',', ''))
+    except ValueError:
+        return None
+
+
+def parse_search_page(html: str) -> Optional[list[dict]]:
+    """Parse a Yahoo Auctions search results page.
+
+    Returns a list of items ({id, title, price, buy_now_price, bids,
+    end_time, is_fleamarket, is_fixed_price, link}), [] when Yahoo found no
+    exact matches, or None when the page isn't a results page we understand
+    (bot challenge, error page, markup change): callers must not read None
+    as "no results".
+
+    When nothing matches, Yahoo no longer shows an empty page: it falls back
+    to a fuzzy vector search (metadata.isVectorSearch = true) and returns up
+    to 100 loosely related listings; a nonsense query gets thousands. Those
+    are treated as "no results", the same way the old scraper avoided the
+    "related items" page (see _warm_up).
+    """
+    m = _NEXT_DATA_RE.search(html)
+    if m:
+        try:
+            state = json.loads(m.group(1))['props']['pageProps']['initialState']
+            listing = state['search']['items']['listing']
+        except (ValueError, KeyError, TypeError):
+            listing = None
+        if isinstance(listing, dict) and isinstance(listing.get('items'), list):
+            if (listing.get('metadata') or {}).get('isVectorSearch'):
+                return []
+            items = []
+            for it in listing['items']:
+                iid = it.get('auctionId')
+                if not iid:
+                    continue
+                flea = bool(it.get('isFleamarketItem'))
+                items.append({
+                    'id': iid,
+                    'title': it.get('title') or iid,
+                    'price': _to_float(it.get('price')),
+                    'buy_now_price': _to_float(it.get('buyNowPrice')),
+                    'bids': it.get('bidCount'),
+                    'end_time': it.get('endTime'),
+                    'is_fleamarket': flea,
+                    'is_fixed_price': bool(it.get('isFixedPrice')) or flea,
+                    'link': (FLEA_URL if flea else AUCTION_URL).format(iid),
+                })
+            return items
+
+    # Pre-Next.js markup: data-attributes on the Product__imageLink anchors.
+    items, seen = [], set()
+    for tag in _LEGACY_ANCHOR_RE.findall(html):
+        iid = _attr(tag, 'data-auction-id')
+        if not iid or iid in seen:
+            continue
+        seen.add(iid)
+        href = _attr(tag, 'href') or ''
+        items.append({
+            'id': iid,
+            'title': _attr(tag, 'data-auction-title') or iid,
+            'price': _to_float(_attr(tag, 'data-auction-price')),
+            'buy_now_price': None, 'bids': None, 'end_time': None,
+            'is_fleamarket': False, 'is_fixed_price': False,
+            'link': href if href.startswith('http') else AUCTION_URL.format(iid),
+        })
+    if items:
+        return items
+    if 'Empty__title' in html or '条件に一致する商品は見つかりませんでした' in html:
+        return []
+    return None
+
+
+def describe_unparsed(html: str, status=None) -> str:
+    """One line saying why a page wasn't usable (blocked vs markup change)."""
+    t = re.search(r'<title[^>]*>(.*?)</title>', html, re.S)
+    title = (t.group(1).strip()[:80] if t else '')
+    return (f"status={status} bytes={len(html)} title={title!r} "
+            f"next_data={'__NEXT_DATA__' in html} anchors={html.count('data-auction-id')}")
 
 
 class _YahooBrowser:
@@ -88,12 +188,6 @@ class YahooAuctionsScraper:
     BASE_URL = "https://auctions.yahoo.co.jp"
     USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                   '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36')
-    # Class on the "no results" heading (条件に一致する商品は見つかりませんでした).
-    # Yahoo serves that page with HTTP 404, so the status code alone can't be
-    # used to tell "no results" from "failed".
-    EMPTY_MARKER = 'Empty__title'
-    # Same message as rendered text, for the browser path.
-    EMPTY_TEXT = '条件に一致する商品は見つかりませんでした'
     # Upper bound on waiting for results on the browser path.
     RESULTS_TIMEOUT_S = 15
     # After this many inconclusive HTTP replies in a row (e.g. the runner's IP
@@ -138,7 +232,7 @@ class YahooAuctionsScraper:
             keyword: Search keyword (Japanese or English)
             max_pages: Maximum pages to fetch
         """
-        if BS4_AVAILABLE and self._http_failures < self.HTTP_GIVE_UP_AFTER:
+        if self._http_failures < self.HTTP_GIVE_UP_AFTER:
             self._warm_up()
             listings = self._search_http(keyword)
             if listings is not None:
@@ -183,23 +277,12 @@ class YahooAuctionsScraper:
             logger.warning(f"Yahoo HTTP request failed: {e}")
             return None
         html = resp.text
-        listings = self._parse_listings(BeautifulSoup(html, 'lxml').select('a[data-auction-id]'),
-                                        lambda a, name: a.get(name))
-        if listings:
-            return listings
-        if self.EMPTY_MARKER in html:
-            return []
+        items = parse_search_page(html)
+        if items is not None:
+            return self._to_listings(items)
         # Say why it was rejected, so a blocked runner can be told apart from
         # a markup change without having to reproduce it.
-        soup_title = ''
-        try:
-            t = BeautifulSoup(html, 'lxml').title
-            soup_title = (t.string or '').strip()[:80] if t else ''
-        except Exception:
-            pass
-        logger.warning(f"Yahoo HTTP unusable: status={resp.status_code} "
-                       f"bytes={len(html)} title={soup_title!r} "
-                       f"anchors={html.count('data-auction-id')}")
+        logger.warning(f"Yahoo HTTP unusable: {describe_unparsed(html, resp.status_code)}")
         return None
 
     @contextmanager
@@ -227,19 +310,19 @@ class YahooAuctionsScraper:
             page = self._browser.get_page()
             page.goto(self._search_url(keyword), timeout=30000,
                       wait_until='domcontentloaded')
-            state = self._wait_for_results(page)
-            if state == 'empty':
-                logger.info(f"Yahoo Auctions via browser ({keyword}): 0 listings")
-                return []
-            if state == 'unknown':
-                # Neither results nor the empty heading: don't report an empty
-                # result from a page we don't understand. Returning None makes
-                # the caller retry on a fresh one-off browser (the old path),
-                # so a broken shared session costs speed, never listings.
-                logger.warning(f"Yahoo shared browser saw no results and no empty "
-                               f"marker ({keyword}); retrying with a fresh browser")
+            items = self._wait_for_results(page)
+            if items is None:
+                # Not a results page we understand: don't report an empty
+                # result from it. Returning None makes the caller retry on a
+                # fresh one-off browser (the old path), so a broken shared
+                # session costs speed, never listings. Close this one first:
+                # a second sync_playwright() can't start on this thread while
+                # it is running, and the next keyword relaunches it anyway.
+                logger.warning(f"Yahoo shared browser got an unusable page ({keyword}): "
+                               f"{describe_unparsed(page.content())}; retrying with a fresh browser")
+                self._browser.close()
                 return None
-            listings = self._extract_listings(page)
+            listings = self._to_listings(items)
             logger.info(f"Yahoo Auctions via browser ({keyword}): {len(listings)} listings")
             return listings
         except Exception as e:
@@ -249,23 +332,24 @@ class YahooAuctionsScraper:
             self._browser.close()
             return None
 
-    def _wait_for_results(self, page) -> str:
-        """Wait for result anchors or the empty-results heading.
+    def _wait_for_results(self, page) -> Optional[list[dict]]:
+        """Wait until the page parses as a results page; return its items.
 
-        Replaces a fixed 5s + 3s sleep. Yahoo is server-rendered, so results
-        are usually there as soon as navigation finishes.
+        Returns None if it never does within RESULTS_TIMEOUT_S (a bot
+        challenge is waited out). Yahoo is server-rendered, so the data is
+        usually there as soon as navigation finishes.
         """
         deadline = time.monotonic() + self.RESULTS_TIMEOUT_S
         while time.monotonic() < deadline:
             title = (page.title() or '').lower()
             if 'just a moment' in title or 'checking' in title or 'verify' in title:
                 deadline = max(deadline, time.monotonic() + 5)
-            elif page.query_selector('a[data-auction-id]'):
-                return 'items'
-            elif page.get_by_text(self.EMPTY_TEXT).count():
-                return 'empty'
+            else:
+                items = parse_search_page(page.content())
+                if items is not None:
+                    return items
             time.sleep(0.25)
-        return 'unknown'
+        return None
 
     def _search_browser(self, keyword: str) -> list[dict]:
         """Playwright path, used only when HTTP is inconclusive."""
@@ -340,60 +424,30 @@ class YahooAuctionsScraper:
     def _extract_listings(self, page) -> list[dict]:
         """Extract listings from a Playwright page."""
         try:
-            links = page.query_selector_all('a[data-auction-id]')
+            items = parse_search_page(page.content())
         except Exception as e:
             logger.error(f"Error extracting Yahoo Auctions listings: {e}")
             return []
-        return self._parse_listings(links, lambda a, name: a.get_attribute(name))
+        return self._to_listings(items or [])
 
-    def _parse_listings(self, anchors, attr) -> list[dict]:
-        """Build listings from result anchors.
-
-        Uses the data-attributes on Product__imageLink anchors, which are the
-        same in the server HTML and the rendered page. `attr(anchor, name)`
-        reads an attribute from either a BeautifulSoup tag or a Playwright
-        element handle.
-        """
-        listings = []
-        seen_ids = set()
-
-        for link in anchors:
-            try:
-                item_id = attr(link, 'data-auction-id')
-                if not item_id or item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-
-                title = attr(link, 'data-auction-title') or item_id
-                title = title[:100]
-
-                price = None
-                price_str = attr(link, 'data-auction-price')
-                if price_str:
-                    try:
-                        price = float(price_str.replace(',', ''))
-                    except ValueError:
-                        pass
-
-                href = attr(link, 'href') or ''
-                full_link = href if href.startswith('http') else f"{self.BASE_URL}/jp/auction/{item_id}"
-
-                listings.append({
-                    'listing_id': f'yahoo-{item_id}',
-                    'item_id': f'yahoo-{item_id}',
-                    'title': title,
-                    'price': price,
-                    'currency': '¥',
-                    'listing_type': 'auction',
-                    'link': full_link,
-                    'platform': 'yahoo_auctions_jp',
-                    'scraped_at': datetime.now().isoformat()
-                })
-
-            except Exception:
-                continue
-
-        return listings
+    @staticmethod
+    def _to_listings(items: list[dict]) -> list[dict]:
+        """Turn parse_search_page() items into the monitor's listing dicts."""
+        now = datetime.now().isoformat()
+        return [{
+            'listing_id': f"yahoo-{it['id']}",
+            'item_id': f"yahoo-{it['id']}",
+            'title': it['title'][:100],
+            'price': it['price'],
+            'buy_now_price': it['buy_now_price'],
+            'bids': it['bids'],
+            'end_time': it['end_time'],
+            'currency': '¥',
+            'listing_type': 'buy_it_now' if it['is_fixed_price'] else 'auction',
+            'link': it['link'],
+            'platform': 'yahoo_auctions_jp',
+            'scraped_at': now,
+        } for it in items]
 
 
 if __name__ == '__main__':

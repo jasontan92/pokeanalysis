@@ -18,6 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, quote_plus
+from yahoo_auctions_scraper import parse_search_page
 
 # Fix Windows console encoding for Japanese characters
 if sys.platform == 'win32':
@@ -703,16 +704,12 @@ def search_yahoo_auctions(page, results):
             wait_for_page_load(page)
             page.wait_for_timeout(3000)
 
-            items = page.query_selector_all('.Product, .cf, [data-auction-id], .Product__titleLink')
+            items = parse_search_page(page.content()) or []  # __NEXT_DATA__ listings (Dec 2026 markup)
 
             for item in items[:30]:
                 try:
-                    title_el = item.query_selector('.Product__titleLink, .Product__title a, a')
-                    if not title_el:
-                        continue
-
-                    title = title_el.inner_text().strip()[:120]
-                    href = title_el.get_attribute('href')
+                    title = item['title'][:120]
+                    href = item['link']
 
                     if should_exclude(title):
                         continue
@@ -722,8 +719,7 @@ def search_yahoo_auctions(page, results):
                         continue
                     seen_titles.add(title_key)
 
-                    price_el = item.query_selector('.Product__priceValue, .Product__price')
-                    price_text = price_el.inner_text().strip() if price_el else "N/A"
+                    price_text = f"{item['price']:,.0f}円" if item['price'] is not None else "N/A"
 
                     price_raw = None
                     m = re.search(r'([\d,]+)', price_text)

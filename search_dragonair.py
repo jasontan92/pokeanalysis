@@ -8,6 +8,7 @@ import re
 import sys
 import time
 from datetime import datetime
+from yahoo_auctions_scraper import parse_search_page
 
 # Fix Windows console encoding for Japanese characters
 if sys.platform == 'win32':
@@ -169,25 +170,18 @@ def search_yahoo_auctions(page, results):
             page.wait_for_timeout(3000)
 
             # Try to find auction items
-            items = page.query_selector_all('.Product, .cf, [data-auction-id], .Product__titleLink')
+            items = parse_search_page(page.content()) or []  # __NEXT_DATA__ listings (Dec 2026 markup)
 
             for item in items[:20]:  # Limit to first 20
                 try:
-                    # Try to get title
-                    title_el = item.query_selector('.Product__titleLink, .Product__title a, a')
-                    if not title_el:
-                        continue
-
-                    title = title_el.inner_text().strip()[:100]
-                    href = title_el.get_attribute('href')
+                    title = item['title'][:100]
+                    href = item['link']
 
                     # Check if Dragonair related
                     if 'ハクリュー' not in title and 'dragonair' not in title.lower():
                         continue
 
-                    # Try to get price
-                    price_el = item.query_selector('.Product__priceValue, .Product__price')
-                    price = price_el.inner_text().strip() if price_el else "N/A"
+                    price = f"{item['price']:,.0f}円" if item['price'] is not None else "N/A"
 
                     results.append({
                         'platform': 'Yahoo Auctions JP',
