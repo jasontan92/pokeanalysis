@@ -1,0 +1,114 @@
+name: Art Scanner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 * * * *'  # Hourly watchdog — restarts the chain if a run dies
+                          # before reaching the Dispatch next run step.
+
+# Queue runs back-to-back instead of overlapping. This both prevents the
+# git push race on data/art_seen_listings.json and means the watchdog cron
+# is harmless when the chain is already running.
+concurrency:
+  group: monitor-art
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # for git push state
+  actions: write    # for self-dispatch via gh workflow run
+
+jobs:
+  art:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # checkout pins the SHA main had when this run was QUEUED. The chain
+      # self-dispatches and the watchdog cron queues behind it, so that SHA can
+      # predate the previous run's state push - which makes every listing it
+      # alerted on look new again. Always start from the real tip of main.
+      - name: Sync to latest main
+        run: |
+          git fetch --depth=1 origin main
+          git reset --hard FETCH_HEAD
+          git log -1 --format='starting from %h %s'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Install xvfb for headless browser
+        run: sudo apt-get install -y xvfb
+
+      - name: Create env file
+        run: |
+          echo "WSJ_TELEGRAM_BOT_TOKEN=${{ secrets.WSJ_TELEGRAM_BOT_TOKEN }}" >> .env
+          echo "ART_TELEGRAM_BOT_TOKEN=${{ secrets.ART_TELEGRAM_BOT_TOKEN }}" >> .env
+          echo "ART_TELEGRAM_CHAT_ID=${{ secrets.ART_TELEGRAM_CHAT_ID }}" >> .env
+          echo "ART_TELEGRAM_THREAD_ID=${{ secrets.ART_TELEGRAM_THREAD_ID }}" >> .env
+
+      - name: Run art scanner (loops internally for 20 min)
+        env:
+          ART_LOOP_BUDGET: '1200'   # 20 min
+          ART_LOOP_SLEEP: '120'     # 2 min between passes
+        run: xvfb-run --auto-servernum python art_monitor.py
+
+      # `git pull --rebase || true; git push || true` reported success even
+      # when the rebase conflicted on the state file and left a detached HEAD,
+      # silently dropping the dedup state for every alert just sent. Merge the
+      # runner's copy with origin's (both hold real alerts), retry a lost race,
+      # and fail loudly rather than quietly setting up repeat alerts.
+      - name: Save state
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ ! -f data/art_seen_listings.json ]; then
+            echo "No state file written this run - nothing to save."
+            exit 0
+          fi
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+          cp data/art_seen_listings.json "$RUNNER_TEMP/art_local.json"
+          for attempt in 1 2 3 4 5; do
+            git fetch --depth=1 origin main
+            git reset --hard FETCH_HEAD
+            git show FETCH_HEAD:data/art_seen_listings.json > "$RUNNER_TEMP/art_remote.json" || echo '{}' > "$RUNNER_TEMP/art_remote.json"
+            python merge_state.py "$RUNNER_TEMP/art_local.json" "$RUNNER_TEMP/art_remote.json" -o data/art_seen_listings.json
+            git add data/art_seen_listings.json
+            if git diff --staged --quiet; then
+              echo "State unchanged - nothing to push."
+              exit 0
+            fi
+            git commit -m "Update state (art)"
+            if git push origin HEAD:main; then
+              echo "State pushed on attempt $attempt."
+              exit 0
+            fi
+            echo "Push rejected on attempt $attempt (main moved) - re-merging."
+          done
+          echo "::error::Could not push data/art_seen_listings.json after 5 attempts."
+          echo "::error::Dedup state for this run is lost; expect repeat alerts."
+          exit 1
+
+      - name: Dispatch next run
+        # Always chain — even if an earlier step failed — so the chain
+        # is self-healing. concurrency:cancel-in-progress=false guarantees
+        # the new run waits for this one to fully exit before starting.
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run monitor-art.yml --ref main

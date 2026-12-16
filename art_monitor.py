@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+Art Scanner: new listings of original art on Mercari JP, Yahoo Auctions JP
+(incl. Yahoo!フリマ) and Rakuma, posted to their own Telegram chat/thread.
+
+Tracks
+  - amano: Yoshitaka Amano originals (桐オーダー, キャンバス原画, 原画...), using
+    the title rules of search_amano_original.py. Prints, merch and cards are dropped.
+  - dbz / bleach / naruto / onepiece: production art (セル画, 原画, 動画, 修正,
+    レイアウト, 絵コンテ, 背景画). Reproductions, artbooks and fan art are dropped,
+    and so are the later series: Dragon Ball GT / Super / Kai / Daima,
+    Naruto Shippuden / Boruto, Bleach TYBW, and One Piece from the
+    Fish-Man Island arc (episode 517, the timeskip) and the 2009+ films on.
+
+Alerts go to ART_TELEGRAM_CHAT_ID (and ART_TELEGRAM_THREAD_ID, a forum topic,
+if set), sent by ART_TELEGRAM_BOT_TOKEN or, failing that, the manga bot.
+State: data/art_seen_listings.json ({"seen": {link: iso time}}), merged by
+merge_state.py in the workflow. The first run posts at most FIRST_RUN_CAP
+listings per track and marks the rest seen.
+
+  python art_monitor.py            loop for ART_LOOP_BUDGET seconds
+  python art_monitor.py --once     one pass
+  python art_monitor.py --dry-run  one pass, print alerts instead of sending, no state written
+  --no-mercari / --no-yahoo / --no-rakuma  skip that site (local tests: spare the home IP)
+"""
+
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+from dotenv import load_dotenv
+from playwright.sync_api import sync_playwright
+
+from mercari_scraper import MercariSession
+from yahoo_auctions_scraper import YahooAuctionsScraper, parse_search_page
+import search_amano_original as amano
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s',
+                    handlers=[logging.StreamHandler(sys.stdout)])
+log = logging.getLogger('art')
+
+STATE_FILE = Path('data/art_seen_listings.json')
+CLEANUP_DAYS = 30
+FIRST_RUN_CAP = 25
+GAP_S = {'Mercari': 4, 'Yahoo': float(os.getenv('ART_YAHOO_GAP', '6')), 'Rakuma': 2}
+UA = YahooAuctionsScraper.USER_AGENT
+
+# --------------------------------------------------------------------------- what to look for
+
+PROD_TERMS = ['セル画', '原画', '動画']
+PROD_RE = re.compile(
+    r'セル画|生セル|セル\s*\d+\s*枚|原画(?!集|展|美術館|ポスター)|原動画|動画用紙|動画\s*\d+\s*枚|動画\s*セット|'
+    r'作監|修正原画|修正画|レイアウト|絵コンテ|背景画|背景美術|タイムシート')
+# Reproductions, books, goods and fan drawings.
+JUNK_RE = re.compile(
+    r'複製|コピー|レプリカ|模写|トレース|ファンアート|手描きイラスト|手書きイラスト|オリジナルイラスト|'
+    r'イラスト依頼|アナログイラスト|原画集|原画展|画集|ポスター|カード|クリアファイル|ステッカー|シール|'
+    r'下敷き|キーホルダー|アクリル|アクスタ|フィギュア|DVD|Blu-?ray|ブルーレイ|プリント|印刷|版画|ジクレ|'
+    r'ポストカード|タペストリー|復刻|ART\s*BOOK|アートブック|ムック|雑誌|単行本|コミック|缶バッ|Tシャツ|'
+    r'セル画風|風セル|色紙|設定資料集|ジグソー|パズル|カレンダー|ゲーム|一番くじ|原画アート|メモリアル原画|'
+    r'名場面原画|モ写|ビジュアルシート', re.I)
+
+SERIES = {
+    'dbz': {
+        'label': 'Dragon Ball / DBZ', 'emoji': '🐉', 'query': 'ドラゴンボール',
+        'match': re.compile(r'ドラゴンボール|DRAGON\s*BALL|ＤＲＡＧＯＮ|DBZ|ＤＢＺ', re.I),
+        'exclude': re.compile(
+            r'GT|ＧＴ|ドラゴンボール\s*超|ドラゴンボール\s*スーパー|DB\s*超|ドラゴンボール\s*改|ダイマ|DAIMA|'
+            r'ヒーローズ|HEROES|超ブロリー|スーパーヒーロー|SUPER\s*HERO|神と神|復活の|レジェンズ|'
+            r'ゼノバース|ファイターズ|スパーキング|ドッカン', re.I),
+    },
+    'bleach': {
+        'label': 'BLEACH', 'emoji': '⚔️', 'query': 'BLEACH',
+        'match': re.compile(r'BLEACH|ＢＬＥＡＣＨ|ブリーチ', re.I),
+        'exclude': re.compile(r'千年血戦|TYBW|Thousand', re.I),
+    },
+    'naruto': {
+        'label': 'NARUTO', 'emoji': '🍥', 'query': 'NARUTO',
+        'match': re.compile(r'NARUTO|ＮＡＲＵＴＯ|ナルト', re.I),
+        'exclude': re.compile(r'疾風伝|シッピューデン|SHIPPUDEN|BORUTO|ボルト|THE\s*LAST|ザ・?ラスト|'
+                              r'NEXT\s*GENERATIONS', re.I),
+    },
+    'onepiece': {
+        'label': 'ONE PIECE', 'emoji': '🏴‍☠️', 'query': 'ワンピース',
+        'match': re.compile(r'ワンピース|ONE\s*PIECE|ＯＮＥ\s*ＰＩＥＣＥ', re.I),
+        'exclude': re.compile(r'FILM\s*RED|フィルムレッド|STAMPEDE|スタンピード|FILM\s*GOLD|FILM\s*Z\b|'
+                              r'フィルムゼット|STRONG\s*WORLD|ストロングワールド|魚人島|パンクハザード|'
+                              r'ドレスローザ|ホールケーキ|ワノ|エッグヘッド|新世界|G-?5|Ｇ－５', re.I),
+        'max_episode': 516,   # 517 = first post-timeskip episode
+    },
+}
+AMANO_HINT_RE = re.compile(r'原画(?!展|集)|オリジナル|桐|キャンバス|アールビバン|一点|肉筆|手描き|手書き|水彩|'
+                           r'ドローイング|アクリル画|オーダー(?!版画)')
+# Cards, slabs and event goods that slip past the Amano merch rules.
+AMANO_JUNK_RE = re.compile(r'OP\d{2}-|箔押し|パラレル|\bSEC\b|SEC-P|ARS\s*\d|PSA|BGS|CGC|入場券|チケット|'
+                           r'非売品|トレカ|TCG', re.I)
+EPISODE_RE = re.compile(r'(?:第|EP\.?\s*|#)(\d{1,4})\s*話?|(\d{1,4})\s*話', re.I)
+
+
+def classify(e) -> str | None:
+    """Return the track a listing belongs to, or None to skip it."""
+    t = e['title']
+    if e['track'] == 'amano':
+        if amano.title_verdict({'title': t, 'platform': e['platform'], 'price_jpy': e.get('price_jpy')}) != 'check':
+            return None
+        if AMANO_JUNK_RE.search(t):
+            return None
+        if AMANO_HINT_RE.search(t) or e.get('pricey'):
+            return 'amano'
+        return None
+    s = SERIES[e['track']]
+    if not s['match'].search(t) or not PROD_RE.search(t):
+        return None
+    if JUNK_RE.search(t) or s['exclude'].search(t):
+        return None
+    ep = EPISODE_RE.search(t)
+    if ep and s.get('max_episode') and int(ep.group(1) or ep.group(2)) > s['max_episode']:
+        return None
+    return e['track']
+
+
+# --------------------------------------------------------------------------- searches
+
+def searches():
+    """(platform, track, url, extra) for one pass."""
+    out = []
+    mer = 'https://jp.mercari.com/search?keyword={}&status=on_sale&order=desc&sort=created_time'
+    out += [('Mercari', 'amano', mer.format(quote('天野喜孝')) + '&category_id=84', {}),
+            ('Mercari', 'amano', mer.format(quote('天野喜孝')) + '&price_min=50000', {'pricey': True}),
+            ('Mercari', 'amano', mer.format(quote('天野喜孝 原画')), {}),
+            ('Mercari', 'amano', mer.format(quote('天野喜孝 オーダー')), {})]
+    for key, s in SERIES.items():
+        for term in PROD_TERMS:
+            out.append(('Mercari', key, mer.format(quote(f"{s['query']} {term}")), {}))
+    ya = 'https://auctions.yahoo.co.jp/search/search?p={}&va={}&exflg=1&n=100&s1=new&o1=d'
+    out.append(('Yahoo', 'amano', ya.format(quote('天野喜孝'), quote('天野喜孝')), {}))
+    for key, s in SERIES.items():
+        for term in PROD_TERMS:
+            q = f"{s['query']} {term}"
+            out.append(('Yahoo', key, ya.format(quote(q), quote(q)), {}))
+    ra = 'https://fril.jp/s?query={}&transaction=selling&sort=created_at&order=desc'
+    out.append(('Rakuma', 'amano', ra.format(quote('天野喜孝')), {}))
+    for key, s in SERIES.items():
+        for term in ('セル画', '原画'):
+            out.append(('Rakuma', key, ra.format(quote(f"{s['query']} {term}")), {}))
+    return out
+
+
+def mercari_pass(jobs):
+    found = []
+    with sync_playwright() as p:
+        ms = MercariSession(p)
+        try:
+            for _, track, url, extra in jobs:
+                try:
+                    listings = ms.search(url=url, attempts=2)
+                except Exception as ex:
+                    log.warning(f"Mercari {url}: {ex}")
+                    listings = []
+                for l in listings:
+                    iid = l['item_id'].replace('mercari-', '')
+                    yen = l['price'] if l.get('currency') == '¥' else None
+                    found.append({'platform': 'Mercari', 'track': track, 'title': l.get('title', ''),
+                                  'price_jpy': yen, 'price_raw': l.get('price'), 'currency': l.get('currency'),
+                                  'link': f'https://jp.mercari.com/item/{iid}', **extra})
+                time.sleep(GAP_S['Mercari'])
+        finally:
+            ms.close()
+    return found
+
+
+def yahoo_pass(jobs):
+    found, y = [], YahooAuctionsScraper()
+    y._warm_up()   # cookie-less searches get "related items" instead of matches
+    for _, track, url, extra in jobs:
+        try:
+            r = y.http.get(url, timeout=25)
+            items = parse_search_page(r.text) if r.status_code < 400 else None
+        except Exception as ex:
+            log.warning(f"Yahoo {url}: {ex}")
+            items = None
+        if items is None:
+            log.warning(f"Yahoo page not understood ({url[:90]}); skipping the rest of Yahoo this pass")
+            break
+        for it in items:
+            found.append({'platform': 'YahooFlea' if it['is_fleamarket'] else 'Yahoo', 'track': track,
+                          'title': it['title'], 'price_jpy': it['price'] or it['buy_now_price'],
+                          'bids': it['bids'], 'ends': it['end_time'], 'link': it['link'], **extra})
+        time.sleep(GAP_S['Yahoo'])
+    return found
+
+
+def rakuma_pass(jobs):
+    found, s = [], requests.Session()
+    s.headers.update({'User-Agent': UA, 'Accept-Language': 'ja'})
+    anchor = re.compile(r'<a href="https://item\.fril\.jp/([0-9a-f]+)" class="link_search_image"(.*?)>', re.S)
+    for _, track, url, extra in jobs:
+        try:
+            t = s.get(url, timeout=20).text
+        except Exception as ex:
+            log.warning(f"Rakuma {url}: {ex}")
+            continue
+        for iid, attrs in anchor.findall(t):
+            name = re.search(r'data-rat-item_name="([^"]*)"', attrs)
+            price = re.search(r'data-rat-price="(\d+)"', attrs)
+            found.append({'platform': 'Rakuma', 'track': track,
+                          'title': html.unescape(name.group(1)) if name else iid,
+                          'price_jpy': float(price.group(1)) if price else None,
+                          'link': f'https://item.fril.jp/{iid}', **extra})
+        time.sleep(GAP_S['Rakuma'])
+    return found
+
+
+# --------------------------------------------------------------------------- state + telegram
+
+class State:
+    def __init__(self):
+        self.first_run = not STATE_FILE.exists()
+        self.data = {'seen': {}}
+        if not self.first_run:
+            try:
+                self.data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+            except Exception as ex:
+                log.error(f"State unreadable ({ex}); starting empty but NOT as a first run")
+        self.data.setdefault('seen', {})
+
+    def is_new(self, link):
+        return link not in self.data['seen']
+
+    def mark(self, link):
+        self.data['seen'][link] = datetime.now().isoformat()
+
+    def save(self):
+        cutoff = (datetime.now() - timedelta(days=CLEANUP_DAYS)).isoformat()
+        self.data['seen'] = {k: v for k, v in self.data['seen'].items() if v > cutoff}
+        self.data['last_check'] = datetime.now().isoformat()
+        STATE_FILE.parent.mkdir(exist_ok=True)
+        tmp = STATE_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.data, indent=2), encoding='utf-8')
+        tmp.replace(STATE_FILE)
+
+
+class Telegram:
+    def __init__(self, dry_run=False):
+        self.token = os.getenv('ART_TELEGRAM_BOT_TOKEN') or os.getenv('WSJ_TELEGRAM_BOT_TOKEN', '')
+        self.chat = os.getenv('ART_TELEGRAM_CHAT_ID', '')
+        self.thread = os.getenv('ART_TELEGRAM_THREAD_ID', '')
+        self.dry_run = dry_run
+        if not dry_run and not (self.token and self.chat):
+            log.warning("ART_TELEGRAM_CHAT_ID / bot token not set: alerts are only logged")
+
+    def send(self, text):
+        if self.dry_run or not (self.token and self.chat):
+            print('ALERT >>', re.sub(r'<[^>]+>', '', text).replace('\n', ' | '))
+            return True
+        payload = {'chat_id': self.chat, 'text': text, 'parse_mode': 'HTML'}
+        if self.thread:
+            payload['message_thread_id'] = int(self.thread)
+        for attempt in range(3):
+            try:
+                r = requests.post(f'https://api.telegram.org/bot{self.token}/sendMessage', json=payload, timeout=15)
+                if r.status_code == 200:
+                    return True
+                if r.status_code == 429:
+                    time.sleep(int(r.json().get('parameters', {}).get('retry_after', 5)) + 1)
+                    continue
+                log.error(f"Telegram {r.status_code}: {r.text[:200]}")
+                return False
+            except requests.RequestException as ex:
+                log.error(f"Telegram send failed: {ex}")
+                time.sleep(2)
+        return False
+
+
+def fmt(e):
+    track = e['track']
+    head = ('🎨 <b>Amano original?</b>' if track == 'amano'
+            else f"{SERIES[track]['emoji']} <b>{SERIES[track]['label']} production art</b>")
+    if e.get('price_jpy'):
+        price = f"¥{e['price_jpy']:,.0f}"
+    elif e.get('price_raw'):
+        price = f"{e.get('currency') or '$'}{e['price_raw']:,.0f}"
+    else:
+        price = 'price not shown'
+    extra = ''
+    if e['platform'] == 'Yahoo':
+        extra = f" · {e.get('bids') or 0} bids"
+        if e.get('ends'):
+            extra += f" · ends {str(e['ends'])[5:16].replace('T', ' ')} JST"
+    return (f"{head} [{e['platform']}]\n{html.escape(e['title'])}\n💴 {price}{extra}\n"
+            f"🔗 <a href=\"{e['link']}\">Open listing</a>")
+
+
+# --------------------------------------------------------------------------- run
+
+def one_pass(state, tg, first_run):
+    jobs = searches()
+    found = []
+    for name, fn in (('Mercari', mercari_pass), ('Yahoo', yahoo_pass), ('Rakuma', rakuma_pass)):
+        if f'--no-{name.lower()}' in sys.argv:
+            continue
+        try:
+            got = fn([j for j in jobs if j[0] == name])
+            log.info(f"{name}: {len(got)} listings read")
+            found += got
+        except Exception as ex:
+            log.error(f"{name} pass failed: {ex}", exc_info=True)
+    sent, per_track, done = 0, {}, set()
+    for e in found:
+        if e['link'] in done or not state.is_new(e['link']):
+            continue
+        done.add(e['link'])
+        track = classify(e)
+        if track:
+            per_track[track] = per_track.get(track, 0) + 1
+            if not first_run or per_track[track] <= FIRST_RUN_CAP:
+                if tg.send(fmt(e)):
+                    sent += 1
+                    time.sleep(1.1)   # Telegram: about 1 message a second per chat
+                else:
+                    continue          # not marked seen: retried next pass
+        state.mark(e['link'])
+    log.info(f"Pass done: {len(found)} read, {len(done)} new, {sent} alerts {per_track}")
+    return sent
+
+
+def main():
+    dry = '--dry-run' in sys.argv
+    once = dry or '--once' in sys.argv
+    budget = int(os.getenv('ART_LOOP_BUDGET', '1200'))
+    pause = int(os.getenv('ART_LOOP_SLEEP', '120'))
+    state, tg = State(), Telegram(dry_run=dry)
+    if not dry and not (tg.token and tg.chat):
+        # Running unconfigured would mark everything seen without alerting it.
+        log.error("No ART_TELEGRAM_CHAT_ID / bot token: not scanning (state left untouched)")
+        return 1
+    first = state.first_run
+    if first and not dry:
+        tg.send('🖼 <b>Art tracker started</b>\nAmano originals, and production art (セル画 / 原画 / 動画) '
+                'for Dragon Ball / DBZ, BLEACH, NARUTO and ONE PIECE.\n'
+                'Excluded: GT / Super / Kai, Shippuden / Boruto, TYBW, One Piece from Fish-Man Island on.')
+    deadline = time.monotonic() + budget
+    n = 0
+    while True:
+        n += 1
+        log.info(f"=== Art pass {n} ===")
+        try:
+            one_pass(state, tg, first)
+        except Exception as ex:
+            log.error(f"Pass {n} failed: {ex}", exc_info=True)
+        first = False
+        if not dry:
+            state.save()
+        if once or time.monotonic() + pause >= deadline:
+            break
+        time.sleep(pause)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
