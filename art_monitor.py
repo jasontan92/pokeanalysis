@@ -9,8 +9,7 @@ Tracks
   - dbz / bleach / naruto / onepiece: production art (セル画, 原画, 動画, 修正,
     レイアウト, 絵コンテ, 背景画). Reproductions, artbooks and fan art are dropped,
     and so are the later series: Dragon Ball GT / Super / Kai / Daima,
-    Naruto Shippuden / Boruto, Bleach TYBW, and One Piece from the
-    Fish-Man Island arc (episode 517, the timeskip) and the 2009+ films on.
+    and Naruto Shippuden / Boruto. All of Bleach (incl. TYBW) and One Piece.
 
 Alerts go to ART_TELEGRAM_CHAT_ID (and ART_TELEGRAM_THREAD_ID, a forum topic,
 if set), sent by ART_TELEGRAM_BOT_TOKEN or, failing that, the manga bot.
@@ -81,7 +80,7 @@ SERIES = {
     'bleach': {
         'label': 'BLEACH', 'emoji': '⚔️', 'query': 'BLEACH',
         'match': re.compile(r'BLEACH|ＢＬＥＡＣＨ|ブリーチ', re.I),
-        'exclude': re.compile(r'千年血戦|TYBW|Thousand', re.I),
+        'exclude': None,   # TYBW included (user, 2026-12-16)
     },
     'naruto': {
         'label': 'NARUTO', 'emoji': '🍥', 'query': 'NARUTO',
@@ -92,10 +91,7 @@ SERIES = {
     'onepiece': {
         'label': 'ONE PIECE', 'emoji': '🏴‍☠️', 'query': 'ワンピース',
         'match': re.compile(r'ワンピース|ONE\s*PIECE|ＯＮＥ\s*ＰＩＥＣＥ', re.I),
-        'exclude': re.compile(r'FILM\s*RED|フィルムレッド|STAMPEDE|スタンピード|FILM\s*GOLD|FILM\s*Z\b|'
-                              r'フィルムゼット|STRONG\s*WORLD|ストロングワールド|魚人島|パンクハザード|'
-                              r'ドレスローザ|ホールケーキ|ワノ|エッグヘッド|新世界|G-?5|Ｇ－５', re.I),
-        'max_episode': 516,   # 517 = first post-timeskip episode
+        'exclude': None,   # all eras included (user, 2026-12-16)
     },
 }
 AMANO_HINT_RE = re.compile(r'原画(?!展|集)|オリジナル|桐|キャンバス|アールビバン|一点|肉筆|手描き|手書き|水彩|'
@@ -120,7 +116,7 @@ def classify(e) -> str | None:
     s = SERIES[e['track']]
     if not s['match'].search(t) or not PROD_RE.search(t):
         return None
-    if JUNK_RE.search(t) or s['exclude'].search(t):
+    if JUNK_RE.search(t) or (s['exclude'] and s['exclude'].search(t)):
         return None
     ep = EPISODE_RE.search(t)
     if ep and s.get('max_episode') and int(ep.group(1) or ep.group(2)) > s['max_episode']:
@@ -347,7 +343,7 @@ def main():
     if first and not dry:
         tg.send('🖼 <b>Art tracker started</b>\nAmano originals, and production art (セル画 / 原画 / 動画) '
                 'for Dragon Ball / DBZ, BLEACH, NARUTO and ONE PIECE.\n'
-                'Excluded: GT / Super / Kai, Shippuden / Boruto, TYBW, One Piece from Fish-Man Island on.')
+                'Excluded: Dragon Ball GT / Super / Kai, Naruto Shippuden / Boruto.')
     deadline = time.monotonic() + budget
     n = 0
     while True:
