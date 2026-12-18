@@ -6,7 +6,7 @@ Art Scanner: new listings of original art on Mercari JP, Yahoo Auctions JP
 Tracks
   - amano: Yoshitaka Amano originals (桐オーダー, キャンバス原画, 原画...), using
     the title rules of search_amano_original.py. Prints, merch and cards are dropped.
-  - dbz / bleach / naruto / onepiece: production art (セル画, 原画, 動画, 修正,
+  - dbz / bleach / naruto / onepiece / hxh: production art (セル画, 原画, 動画, 修正,
     レイアウト, 絵コンテ, 背景画). Reproductions, artbooks and fan art are dropped,
     and so are the later series: Dragon Ball GT / Super / Kai / Daima,
     and Naruto Shippuden / Boruto. All of Bleach (incl. TYBW) and One Piece.
@@ -93,6 +93,13 @@ SERIES = {
         'match': re.compile(r'ワンピース|ONE\s*PIECE|ＯＮＥ\s*ＰＩＥＣＥ', re.I),
         'exclude': None,   # all eras included (user, 2026-12-16)
     },
+    'hxh': {
+        # Both anime: 1999 Nippon Animation (cels) and 2011 Madhouse (genga/douga).
+        'label': 'HUNTER×HUNTER', 'emoji': '🃏', 'query': ['ハンターハンター', 'HUNTER×HUNTER'],
+        'match': re.compile(r'HUNTER\s*[×xXＸ✕]\s*HUNTER|ＨＵＮＴＥＲ\s*[×ｘＸ]\s*ＨＵＮＴＥＲ|'
+                            r'ハンター\s*[×xＸ]?\s*ハンター|\bHxH\b', re.I),
+        'exclude': None,
+    },
 }
 AMANO_HINT_RE = re.compile(r'原画(?!展|集)|オリジナル|桐|キャンバス|アールビバン|一点|肉筆|手描き|手書き|水彩|'
                            r'ドローイング|アクリル画|オーダー(?!版画)')
@@ -126,6 +133,10 @@ def classify(e) -> str | None:
 
 # --------------------------------------------------------------------------- searches
 
+def queries(s):
+    return s['query'] if isinstance(s['query'], list) else [s['query']]
+
+
 def searches():
     """(platform, track, url, extra) for one pass."""
     out = []
@@ -136,18 +147,21 @@ def searches():
             ('Mercari', 'amano', mer.format(quote('天野喜孝 オーダー')), {})]
     for key, s in SERIES.items():
         for term in PROD_TERMS:
-            out.append(('Mercari', key, mer.format(quote(f"{s['query']} {term}")), {}))
+            for q in queries(s):
+                out.append(('Mercari', key, mer.format(quote(f"{q} {term}")), {}))
     ya = 'https://auctions.yahoo.co.jp/search/search?p={}&va={}&exflg=1&n=100&s1=new&o1=d'
     out.append(('Yahoo', 'amano', ya.format(quote('天野喜孝'), quote('天野喜孝')), {}))
     for key, s in SERIES.items():
         for term in PROD_TERMS:
-            q = f"{s['query']} {term}"
-            out.append(('Yahoo', key, ya.format(quote(q), quote(q)), {}))
+            for base in queries(s):
+                q = f"{base} {term}"
+                out.append(('Yahoo', key, ya.format(quote(q), quote(q)), {}))
     ra = 'https://fril.jp/s?query={}&transaction=selling&sort=created_at&order=desc'
     out.append(('Rakuma', 'amano', ra.format(quote('天野喜孝')), {}))
     for key, s in SERIES.items():
         for term in ('セル画', '原画'):
-            out.append(('Rakuma', key, ra.format(quote(f"{s['query']} {term}")), {}))
+            for q in queries(s):
+                out.append(('Rakuma', key, ra.format(quote(f"{q} {term}")), {}))
     return out
 
 
@@ -228,6 +242,7 @@ class State:
             except Exception as ex:
                 log.error(f"State unreadable ({ex}); starting empty but NOT as a first run")
         self.data.setdefault('seen', {})
+        self.data.setdefault('tracks', [])
 
     def is_new(self, link):
         return link not in self.data['seen']
@@ -318,13 +333,15 @@ def one_pass(state, tg, first_run):
         track = classify(e)
         if track:
             per_track[track] = per_track.get(track, 0) + 1
-            if not first_run or per_track[track] <= FIRST_RUN_CAP:
+            capped = first_run or track not in state.data['tracks']
+            if not capped or per_track[track] <= FIRST_RUN_CAP:
                 if tg.send(fmt(e)):
                     sent += 1
                     time.sleep(1.1)   # Telegram: about 1 message a second per chat
                 else:
                     continue          # not marked seen: retried next pass
         state.mark(e['link'])
+    state.data['tracks'] = sorted(set(state.data['tracks']) | set(SERIES) | {'amano'})
     log.info(f"Pass done: {len(found)} read, {len(done)} new, {sent} alerts {per_track}")
     return sent
 
@@ -342,7 +359,7 @@ def main():
     first = state.first_run
     if first and not dry:
         tg.send('🖼 <b>Art tracker started</b>\nAmano originals, and production art (セル画 / 原画 / 動画) '
-                'for Dragon Ball / DBZ, BLEACH, NARUTO and ONE PIECE.\n'
+                'for Dragon Ball / DBZ, BLEACH, NARUTO, ONE PIECE and HUNTER×HUNTER.\n'
                 'Excluded: Dragon Ball GT / Super / Kai, Naruto Shippuden / Boruto.')
     deadline = time.monotonic() + budget
     n = 0
