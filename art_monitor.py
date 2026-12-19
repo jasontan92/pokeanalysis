@@ -118,7 +118,8 @@ EPISODE_RE = re.compile(r'(?:第|EP\.?\s*|#)(\d{1,4})\s*話?|(\d{1,4})\s*話', r
 # Drew Struzan. Sellers write ストルーザン / ストゥルーザン / ストゥルザン, or only ドゥルー
 # (as on Nature Boy's labels). Nature Boy originals: certificate Medium "ORIGINAL",
 # edition fields blank, label title ending (原画).
-STRUZAN_QUERIES = ['Drew Struzan', 'ドリュー・ストルーザン', 'ドゥルー・ストゥルーザン']
+# Yahoo matches the spelling literally, so the run-together form needs its own search.
+STRUZAN_QUERIES = ['Drew Struzan', 'ドリュー・ストルーザン', 'ドゥルー・ストゥルーザン', 'ドゥルーストゥルーザン']
 STRUZAN_RE = re.compile(r'スト[ゥウ]?ル[ー\-]?ザン|STRUZAN', re.I)
 STRUZAN_FIRST_RE = re.compile(r'ドゥルー(?![ァ-ヴー・])')
 STRUZAN_ORIG_RE = re.compile(
