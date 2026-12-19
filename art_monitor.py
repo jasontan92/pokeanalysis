@@ -11,6 +11,10 @@ Tracks
     and so are the later series: Dragon Ball GT / Super / Kai / Daima,
     and Naruto Shippuden / Boruto. All of Bleach (incl. TYBW) and One Piece.
 
+  - struzan: Drew Struzan originals. Prints, posters and books are dropped. When the
+    title doesn't settle it, the description is read; a pricey listing that is
+    still unclear is posted as "not confirmed".
+
 Alerts go to ART_TELEGRAM_CHAT_ID (and ART_TELEGRAM_THREAD_ID, a forum topic,
 if set), sent by ART_TELEGRAM_BOT_TOKEN or, failing that, the manga bot.
 State: data/art_seen_listings.json ({"seen": {link: iso time}}), merged by
@@ -20,6 +24,7 @@ listings per track and marks the rest seen.
   python art_monitor.py            loop for ART_LOOP_BUDGET seconds
   python art_monitor.py --once     one pass
   python art_monitor.py --dry-run  one pass, print alerts instead of sending, no state written
+  --only=struzan                   run just one track
   --no-mercari / --no-yahoo / --no-rakuma  skip that site (local tests: spare the home IP)
 """
 
@@ -30,6 +35,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -109,9 +115,78 @@ AMANO_JUNK_RE = re.compile(r'OP\d{2}-|箔押し|パラレル|\bSEC\b|SEC-P|ARS\s
 EPISODE_RE = re.compile(r'(?:第|EP\.?\s*|#)(\d{1,4})\s*話?|(\d{1,4})\s*話', re.I)
 
 
+# Drew Struzan. Sellers write ストルーザン / ストゥルーザン / ストゥルザン, or only ドゥルー
+# (as on Nature Boy's labels). Nature Boy originals: certificate Medium "ORIGINAL",
+# edition fields blank, label title ending (原画).
+STRUZAN_QUERIES = ['Drew Struzan', 'ドリュー・ストルーザン', 'ドゥルー・ストゥルーザン']
+STRUZAN_RE = re.compile(r'スト[ゥウ]?ル[ー\-]?ザン|STRUZAN', re.I)
+STRUZAN_FIRST_RE = re.compile(r'ドゥルー(?![ァ-ヴー・])')
+STRUZAN_ORIG_RE = re.compile(
+    r'(?<!複製)(?<!複製・)原画(?!集|展|アート)|[一1]点(?:もの|物)|肉筆|ドローイング|スケッチ|鉛筆画|直筆画|'
+    r'ORIGINAL\s*(?:ART(?!\s*PRINT)|DRAWING|PAINTING|SKETCH)|Medium\s*[:：]?\s*ORIGINAL', re.I)
+STRUZAN_PRINT_RE = re.compile(
+    r'版画|複製|ジ[ークグ]*[クグ]レ|GICLEE|シルクスクリーン|セリグラフ|リトグラフ|LITHOGRAPH|SERIGRAPH|'
+    r'レプリカ|プリント|印刷|エディション|\bED\b|(?<![\d/])\d{1,4}\s*/\s*\d{2,4}(?![\d/])|'
+    r'限定\s*\d+\s*[枚部]|\d+\s*[枚部]\s*限定|世界で\s*\d+\s*枚', re.I)
+STRUZAN_MERCH_RE = re.compile(
+    r'画集|アート集|アートブック|ART\s*BOOK|THE\s*ART\s*OF|MOVIE\s*POSTERS|WORKS|ワークス|OEUVRE|図録|洋書|大型本|絵本|'
+    r'初版|コミック|小説|雑誌|SHOWCASE|カード|切手|しおり|看板|チラシ|パンフ|フィギュア|DVD|Blu-?ray|'
+    r'Tシャツ|パズル|カレンダー|皿|プレート', re.I)
+STRUZAN_MIN = {'¥': 40000, '$': 300}   # below this an unclear listing isn't worth an alert
+
+
+def struzan_verdict(title, desc=None, price_ok=True) -> str | None:
+    """'original', 'unclear' (description needed, or still unsettled) or None."""
+    t = unicodedata.normalize('NFKC', title)
+    if not STRUZAN_RE.search(t) and not (STRUZAN_FIRST_RE.search(t) and re.search(r'原画|絵画', t)):
+        return None
+    if STRUZAN_PRINT_RE.search(t) or STRUZAN_MERCH_RE.search(t):
+        return None
+    if STRUZAN_ORIG_RE.search(t):       # before ポスター: "ポスター原画" is the poster's artwork
+        return 'original'
+    if 'ポスター' in t or re.search(r'POSTER', t, re.I) or not price_ok:
+        return None
+    if desc:
+        d = unicodedata.normalize('NFKC', desc)
+        if STRUZAN_PRINT_RE.search(re.sub(r'(?:版画|複製|プリント|印刷)(?:物|品)?(?:では|じゃ)(?:ありません|ない|なく)', '', d)):
+            return None
+        if STRUZAN_ORIG_RE.search(d):
+            return 'original'
+    return 'unclear'
+
+
+def struzan_price_ok(e) -> bool:
+    if e.get('price_jpy'):
+        return e['price_jpy'] >= STRUZAN_MIN['¥']
+    return not e.get('price_raw') or e['price_raw'] >= STRUZAN_MIN['$']
+
+
+def read_description(e) -> str:
+    try:
+        if e['platform'] == 'Yahoo':
+            r = requests.get(e['link'], headers={'User-Agent': UA, 'Accept-Language': 'ja'}, timeout=25)
+            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)
+            item = json.loads(m.group(1))['props']['pageProps']['initialState']['item']['detail']['item']
+            time.sleep(GAP_S['Yahoo'])
+            return html.unescape(re.sub(r'<[^>]+>', ' ', item.get('descriptionHtml') or ''))
+        c = dict(e)
+        amano.fetch_descriptions([c], None, {})
+        return c.get('description', '')[:1500]   # a flea page goes on into related items
+    except Exception as ex:
+        log.warning(f"Description of {e['link']} not read: {ex}")
+        return ''
+
+
 def classify(e) -> str | None:
     """Return the track a listing belongs to, or None to skip it."""
     t = e['title']
+    if e['track'] == 'struzan':
+        ok = struzan_price_ok(e)
+        v = struzan_verdict(t, price_ok=ok)
+        if v == 'unclear':
+            v = struzan_verdict(t, read_description(e), ok)
+        e['unconfirmed'] = v == 'unclear'
+        return 'struzan' if v else None
     if e['track'] == 'amano':
         if amano.title_verdict({'title': t, 'platform': e['platform'], 'price_jpy': e.get('price_jpy')}) != 'check':
             return None
@@ -149,6 +224,8 @@ def searches():
         for term in PROD_TERMS:
             for q in queries(s):
                 out.append(('Mercari', key, mer.format(quote(f"{q} {term}")), {}))
+    for q in STRUZAN_QUERIES + ['ドゥルー 原画']:
+        out.append(('Mercari', 'struzan', mer.format(quote(q)), {}))
     ya = 'https://auctions.yahoo.co.jp/search/search?p={}&va={}&exflg=1&n=100&s1=new&o1=d'
     out.append(('Yahoo', 'amano', ya.format(quote('天野喜孝'), quote('天野喜孝')), {}))
     for key, s in SERIES.items():
@@ -156,13 +233,18 @@ def searches():
             for base in queries(s):
                 q = f"{base} {term}"
                 out.append(('Yahoo', key, ya.format(quote(q), quote(q)), {}))
+    for q in STRUZAN_QUERIES:
+        out.append(('Yahoo', 'struzan', ya.format(quote(q), quote(q)), {}))
     ra = 'https://fril.jp/s?query={}&transaction=selling&sort=created_at&order=desc'
     out.append(('Rakuma', 'amano', ra.format(quote('天野喜孝')), {}))
     for key, s in SERIES.items():
         for term in ('セル画', '原画'):
             for q in queries(s):
                 out.append(('Rakuma', key, ra.format(quote(f"{q} {term}")), {}))
-    return out
+    for q in STRUZAN_QUERIES:
+        out.append(('Rakuma', 'struzan', ra.format(quote(q)), {}))
+    only = [a.split('=', 1)[1] for a in sys.argv if a.startswith('--only=')]
+    return [j for j in out if not only or j[1] in only]
 
 
 def mercari_pass(jobs):
@@ -295,6 +377,8 @@ class Telegram:
 def fmt(e):
     track = e['track']
     head = ('🎨 <b>Amano original?</b>' if track == 'amano'
+            else '🎬 <b>Drew Struzan: not confirmed as an original</b>' if e.get('unconfirmed')
+            else '🎬 <b>Drew Struzan original?</b>' if track == 'struzan'
             else f"{SERIES[track]['emoji']} <b>{SERIES[track]['label']} production art</b>")
     if e.get('price_jpy'):
         price = f"¥{e['price_jpy']:,.0f}"
@@ -341,7 +425,7 @@ def one_pass(state, tg, first_run):
                 else:
                     continue          # not marked seen: retried next pass
         state.mark(e['link'])
-    state.data['tracks'] = sorted(set(state.data['tracks']) | set(SERIES) | {'amano'})
+    state.data['tracks'] = sorted(set(state.data['tracks']) | {e['track'] for e in found})
     log.info(f"Pass done: {len(found)} read, {len(done)} new, {sent} alerts {per_track}")
     return sent
 
@@ -358,7 +442,7 @@ def main():
         return 1
     first = state.first_run
     if first and not dry:
-        tg.send('🖼 <b>Art tracker started</b>\nAmano originals, and production art (セル画 / 原画 / 動画) '
+        tg.send('🖼 <b>Art tracker started</b>\nAmano and Drew Struzan originals, and production art (セル画 / 原画 / 動画) '
                 'for Dragon Ball / DBZ, BLEACH, NARUTO, ONE PIECE and HUNTER×HUNTER.\n'
                 'Excluded: Dragon Ball GT / Super / Kai, Naruto Shippuden / Boruto.')
     deadline = time.monotonic() + budget
