@@ -287,7 +287,8 @@ def yahoo_pass(jobs):
         for it in items:
             found.append({'platform': 'YahooFlea' if it['is_fleamarket'] else 'Yahoo', 'track': track,
                           'title': it['title'], 'price_jpy': it['price'] or it['buy_now_price'],
-                          'bids': it['bids'], 'ends': it['end_time'], 'link': it['link'], **extra})
+                          'bids': it['bids'], 'ends': it['end_time'], 'link': it['link'],
+                          'image_url': it.get('image_url'), **extra})
         time.sleep(GAP_S['Yahoo'])
     return found
 
@@ -343,6 +344,19 @@ class State:
         tmp.replace(STATE_FILE)
 
 
+def fetch_image(url):
+    """The picture's bytes, or None. Yahoo only: Telegram shows no link preview for
+    its listings, so the thumbnail from the search results is uploaded instead."""
+    try:
+        r = requests.get(url, headers={'User-Agent': UA}, timeout=15)
+        if r.status_code == 200 and r.headers.get('content-type', '').startswith('image/') and r.content:
+            return r.content
+        log.warning(f"Thumbnail {r.status_code} {r.headers.get('content-type')}: {url[:120]}")
+    except requests.RequestException as ex:
+        log.warning(f"Thumbnail failed: {ex}")
+    return None
+
+
 class Telegram:
     def __init__(self, dry_run=False):
         self.token = os.getenv('ART_TELEGRAM_BOT_TOKEN') or os.getenv('WSJ_TELEGRAM_BOT_TOKEN', '')
@@ -352,22 +366,32 @@ class Telegram:
         if not dry_run and not (self.token and self.chat):
             log.warning("ART_TELEGRAM_CHAT_ID / bot token not set: alerts are only logged")
 
-    def send(self, text):
+    def send(self, text, image_url=None):
         if self.dry_run or not (self.token and self.chat):
-            print('ALERT >>', re.sub(r'<[^>]+>', '', text).replace('\n', ' | '))
+            print('ALERT >>', re.sub(r'<[^>]+>', '', text).replace('\n', ' | '),
+                  f'| [photo] {image_url}' if image_url else '')
             return True
-        payload = {'chat_id': self.chat, 'text': text, 'parse_mode': 'HTML'}
+        photo = fetch_image(image_url) if image_url else None
+        payload = {'chat_id': self.chat, 'parse_mode': 'HTML'}
         if self.thread:
             payload['message_thread_id'] = int(self.thread)
         for attempt in range(3):
             try:
-                r = requests.post(f'https://api.telegram.org/bot{self.token}/sendMessage', json=payload, timeout=15)
+                api = f'https://api.telegram.org/bot{self.token}'
+                if photo:
+                    r = requests.post(f'{api}/sendPhoto', data={**payload, 'caption': text},
+                                      files={'photo': ('photo.jpg', photo)}, timeout=30)
+                else:
+                    r = requests.post(f'{api}/sendMessage', json={**payload, 'text': text}, timeout=15)
                 if r.status_code == 200:
                     return True
                 if r.status_code == 429:
                     time.sleep(int(r.json().get('parameters', {}).get('retry_after', 5)) + 1)
                     continue
                 log.error(f"Telegram {r.status_code}: {r.text[:200]}")
+                if photo:
+                    photo = None          # picture refused: send the alert as text
+                    continue
                 return False
             except requests.RequestException as ex:
                 log.error(f"Telegram send failed: {ex}")
@@ -420,7 +444,7 @@ def one_pass(state, tg, first_run):
             per_track[track] = per_track.get(track, 0) + 1
             capped = first_run or track not in state.data['tracks']
             if not capped or per_track[track] <= FIRST_RUN_CAP:
-                if tg.send(fmt(e)):
+                if tg.send(fmt(e), e.get('image_url')):
                     sent += 1
                     time.sleep(1.1)   # Telegram: about 1 message a second per chat
                 else:

@@ -62,7 +62,7 @@ def parse_search_page(html: str) -> Optional[list[dict]]:
     """Parse a Yahoo Auctions search results page.
 
     Returns a list of items ({id, title, price, buy_now_price, bids,
-    end_time, is_fleamarket, is_fixed_price, link}), [] when Yahoo found no
+    end_time, is_fleamarket, is_fixed_price, image_url, link}), [] when Yahoo found no
     exact matches, or None when the page isn't a results page we understand
     (bot challenge, error page, markup change): callers must not read None
     as "no results".
@@ -98,6 +98,7 @@ def parse_search_page(html: str) -> Optional[list[dict]]:
                     'end_time': it.get('endTime'),
                     'is_fleamarket': flea,
                     'is_fixed_price': bool(it.get('isFixedPrice')) or flea,
+                    'image_url': it.get('imageUrl'),
                     'link': (FLEA_URL if flea else AUCTION_URL).format(iid),
                 })
             return items
@@ -115,7 +116,7 @@ def parse_search_page(html: str) -> Optional[list[dict]]:
             'title': _attr(tag, 'data-auction-title') or iid,
             'price': _to_float(_attr(tag, 'data-auction-price')),
             'buy_now_price': None, 'bids': None, 'end_time': None,
-            'is_fleamarket': False, 'is_fixed_price': False,
+            'is_fleamarket': False, 'is_fixed_price': False, 'image_url': None,
             'link': href if href.startswith('http') else AUCTION_URL.format(iid),
         })
     if items:
